@@ -1,4 +1,53 @@
+--!nocheck
+--!native
 
+--[[                              ...,...,..................                               
+                      ,,,,........,.,...,...........,.,...............,                   
+                 *,,,,,,.,,,,,,,,,,,,,,,,,,,.......,,.,.................,,.               
+                *,,,,,.,,........,,,,,,,,,,,,,,,,,,,,,,,,...............,,,               
+                ,,,,,,,,,,,,,,,,,....,,,,,,,,,,,,,,,,,.....,,,,,,........,,,              
+                ,,,,,,,*&@@@@@%,,/(**...,,,,,,,,,,,...,**,,,/%&@&%*....,,.,,              
+                ,,,,&@(/(((((&@@@@@@@,%*,,,*,*,,,,,**,@@@@@@@@(//////&%...,,              
+               ,,,,/,,,,,,,,,,,*(/#@@@@@(%,****,**@@@@@@#(/*,,,,,,,...,/..,,              
+               *,,,,,,,,,,,,*******///(@#/******(@@@///*****,,,,,,,,,,,,.,,,              
+               *,,,,****************//////*,,,,,****/*************,,,,,,,,,,              
+               ,,,*******///    .//////***,,....,**//**/**    .****,**,,,,,,              
+               .,,,***//              ***,,.....,,,*/             ,****,,,,,              
+               ,,,,,,,,**//********,,,,,,,.......,,,,,*************,...,,,,,(             
+               *,,,,,,,,,,,,,,,,...,,,,,,,.........,,,,......,,,,,,,,,..,.,,&             
+               #,,******,,,,,,,,,,,,,,,,,,.......,.,.....,,,,,,,,,,,,,,,,,,,#             
+                **/////*****,,,,,,,,,,,,,,..........,,,,,,,,,,,,,,,*******,,              
+                ***////////********,,,,,,,.........,,.,*************///***,,              
+                ****/////////////**,,,,,*,,,,,,,,,,,,,.,,/////**********,*,,              
+                ***//////////*,,,,***//****/*//*********,,,,,*((/////*/*,,,               
+                *****//@@**,,,,,,,,**/(/########%&///*,,,,,,,,,/*@@/***,,,,               
+                 *******@@@**,,,,,,**(/@@@@@@@@@@@@/(**,,***/#/@@@***,,,,,                
+                 *********@@@@@@&%@@@@@@@@@(((%@@@@@@@@@&%@@@@@@*,**,,,,,,                
+                 .***********//##%&@@@@@@(#////(#@@@@@@&%#///******,,*,,,                 
+                  **************,,,,***/**************,,,,******,,***,,,                  
+                   ,**********/////////**//////////////*************,,,                   
+                     ************///////((@@@@@@%(/******************                     
+                       **********//**////(@@@@@@/*****************,                       
+                         ****************(@@@@@@/**,************                          
+                            *************(&@@@@@/*************                            
+                              ,**********/%@@@@&/**********                               
+                                  */*//////@@@&%////****                                  
+                                     //////&@@&/////*   
+
+
+-----------------------------------------------------------------
+
+                    discord.gg/vKXWdGT8pc                        
+
+-----------------------------------------------------------------
+
+]]
+
+-- Teleport-queued (queue_on_teleport) runs can start at a low thread
+-- identity that can't touch many Instances ("lacking capability Plugin").
+-- Raise it only when it is below 8: calling setthreadidentity on a normal
+-- executor thread may reset its capabilities, and normal runs worked fine.
+-- Each start is logged to unnamed/ue_start.log for diagnosis.
 local __ueStartLog = {}
 local function __ueAppendLog(entry)
     pcall(function()
@@ -495972,6 +496021,267 @@ task.spawn(function()
             end
         end)
     end)
+
+    -- === LOW-END PERFORMANCE MODE (in Settings tab) ===
+    -- Drops graphics to the lowest level, caps FPS (20 by default), turns off
+    -- shadows, cuts particle/trail/beam effects, and runs GC periodically.
+    -- Everything is restored when the toggle is switched off.
+    pcall(function()
+        local settingsTab
+        for name, tab in pairs(lib.Window.Tabs) do
+            if tostring(name):lower() == 'settings' then settingsTab = tab; break end
+        end
+        if not settingsTab then return end
+
+        local perfGroup = settingsTab:AddRightGroupbox('Performance / Low-End')
+        local perfLabel
+        pcall(function() perfLabel = perfGroup:AddLabel('Status: init', true) end)
+
+        local function setStatus(txt)
+            if not perfLabel then return end
+            pcall(function()
+                if perfLabel.SetText then perfLabel:SetText(txt) else perfLabel.Text = txt end
+            end)
+        end
+
+        pcall(function()
+            perfGroup:AddToggle('IS_LowEndMode', {
+                Text = 'Extreme Low-End Mode',
+                Default = true,
+                Tooltip = 'Lowest graphics, FPS cap 20, shadows off, effect cut, periodic GC',
+            })
+        end)
+        pcall(function()
+            perfGroup:AddToggle('IS_PerfCutFx', {
+                Text = 'Cut Particles / Trails / Beams',
+                Default = true,
+                Tooltip = 'Disables ParticleEmitter, Trail, Beam, Fire, Smoke, Sparkles while Low-End is on',
+            })
+        end)
+        pcall(function()
+            perfGroup:AddSlider('IS_PerfFpsCap', {
+                Text = 'FPS Cap',
+                Default = 20, Min = 10, Max = 60, Rounding = 0,
+                Tooltip = '20 = extreme low load. Uses setfpscap or DFIntTaskSchedulerTargetFps fallback',
+            })
+        end)
+        pcall(function()
+            perfGroup:AddSlider('IS_PerfQuality', {
+                Text = 'Graphics Quality (1 = lowest)',
+                Default = 1, Min = 1, Max = 10, Rounding = 0,
+            })
+        end)
+        pcall(function()
+            perfGroup:AddToggle('IS_PerfGc', {
+                Text = 'GC every 30s',
+                Default = true,
+                Tooltip = 'collectgarbage("collect") while Low-End mode is active',
+            })
+        end)
+        local origQuality, origFps, origShadows, applied = nil, nil, nil, false
+        local applyLowEnd
+        local notifReady = false
+
+        pcall(function()
+            perfGroup:AddButton({
+                Text = 'Apply Now',
+                Func = function()
+                    pcall(applyLowEnd, true)
+                end,
+            })
+        end)
+
+        local function getQuality()
+            local q
+            pcall(function()
+                local s = settings()
+                if s and s.Rendering and type(s.Rendering.QualityLevel) == 'number' then
+                    q = s.Rendering.QualityLevel
+                end
+            end)
+            return q
+        end
+
+        local function applyQuality(q)
+            q = math.clamp(math.floor(tonumber(q) or 1), 1, 10)
+            local any = false
+            if pcall(function() settings().Rendering.QualityLevel = q end) then any = true end
+            pcall(function()
+                local us = UserSettings()
+                local ugs = us and us:GetService('UserGameSettings')
+                if ugs then
+                    local okE, eV = pcall(function() return Enum.SavedQualitySetting['QualityLevel' .. tostring(q)] end)
+                    if okE and eV ~= nil then ugs.SavedQualityLevel = eV end
+                    any = true
+                end
+            end)
+            return any
+        end
+
+        local function capFns()
+            local esc = (getgenv and getgenv()) or {}
+            local setter = setfpscap or esc.setfpscap or set_fps_cap or esc.set_fps_cap or setfpslimit or esc.setfpslimit
+            local getter = getfpscap or esc.getfpscap or get_fps_cap or esc.get_fps_cap or getfpslimit or esc.getfpslimit
+            return type(setter) == 'function' and setter or nil, type(getter) == 'function' and getter or nil
+        end
+
+        local function currentFpsCap()
+            local _, getter = capFns()
+            if not getter then return nil end
+            local ok, v = pcall(getter)
+            if ok and type(v) == 'number' then return v end
+            return nil
+        end
+
+        local function applyFpsCap(cap)
+            cap = math.clamp(math.floor(tonumber(cap) or 20), 1, 240)
+            local setter = capFns()
+            if setter then
+                if pcall(setter, cap) then return true, 'setfpscap' end
+            end
+            local esc = (getgenv and getgenv()) or {}
+            local sf = setfflag or esc.setfflag
+            if type(sf) == 'function' then
+                if pcall(sf, 'DFIntTaskSchedulerTargetFps', tostring(cap)) then
+                    return true, 'fflag'
+                end
+            end
+            return false, 'no-fps-api'
+        end
+
+        local FX_CLASSES = {
+            ParticleEmitter = true,
+            Trail = true,
+            Beam = true,
+            Fire = true,
+            Smoke = true,
+            Sparkles = true,
+        }
+        local fxSaved = {}
+        local fxConn = nil
+
+        local function cutOneFx(inst)
+            if fxSaved[inst] ~= nil then return end
+            local ok, enabled = pcall(function() return inst.Enabled end)
+            if ok and type(enabled) == 'boolean' then
+                fxSaved[inst] = enabled
+                pcall(function() inst.Enabled = false end)
+            end
+        end
+
+        local function enableFxCut(on)
+            if on then
+                if fxConn then return end
+                fxConn = workspace.DescendantAdded:Connect(function(d)
+                    if FX_CLASSES[d.ClassName] then cutOneFx(d) end
+                end)
+                task.spawn(function()
+                    local ok, list = pcall(function() return workspace:GetDescendants() end)
+                    if ok and type(list) == 'table' then
+                        for _, d in ipairs(list) do
+                            if FX_CLASSES[d.ClassName] then cutOneFx(d) end
+                            if #fxSaved % 500 == 0 and #fxSaved > 0 then task.wait() end
+                        end
+                    end
+                end)
+            else
+                if fxConn then
+                    pcall(function() fxConn:Disconnect() end)
+                    fxConn = nil
+                end
+                for inst, orig in pairs(fxSaved) do
+                    pcall(function()
+                        if inst and inst.Parent ~= nil then inst.Enabled = orig end
+                    end)
+                end
+                table.clear(fxSaved)
+            end
+        end
+
+        local function lowEndOn()
+            return Toggles.IS_LowEndMode and Toggles.IS_LowEndMode.Value
+        end
+
+        applyLowEnd = function(showToast)
+            if not lowEndOn() then
+                if applied then
+                    applied = false
+                    if origQuality then pcall(applyQuality, origQuality) end
+                    if origFps then pcall(applyFpsCap, origFps) end
+                    if origShadows ~= nil then
+                        pcall(function() game:GetService('Lighting').GlobalShadows = origShadows end)
+                        origShadows = nil
+                    end
+                    pcall(enableFxCut, false)
+                    setStatus('OFF')
+                end
+                return
+            end
+
+            if not applied then
+                origQuality = getQuality()
+                origFps = currentFpsCap()
+                pcall(function() origShadows = game:GetService('Lighting').GlobalShadows end)
+                applied = true
+            end
+
+            local q = (Options.IS_PerfQuality and Options.IS_PerfQuality.Value) or 1
+            local cap = (Options.IS_PerfFpsCap and Options.IS_PerfFpsCap.Value) or 20
+            local okQ = applyQuality(q)
+            local okF, howF = applyFpsCap(cap)
+            pcall(function() game:GetService('Lighting').GlobalShadows = false end)
+            local cutFx = Toggles.IS_PerfCutFx and Toggles.IS_PerfCutFx.Value
+            pcall(enableFxCut, cutFx == true)
+
+            setStatus(('ON | Q=%s | FPS=%s (%s)%s'):format(
+                tostring(q), tostring(cap), tostring(howF),
+                cutFx and ' | FX cut' or ''))
+            if showToast and lib and lib.Notify then
+                pcall(function()
+                    lib:Notify(('[LowEnd] Q=%s FPS=%s via %s'):format(tostring(q), tostring(cap), tostring(howF)), 3)
+                end)
+            end
+        end
+
+        for _, name in ipairs({'IS_LowEndMode', 'IS_PerfCutFx', 'IS_PerfFpsCap', 'IS_PerfQuality', 'IS_PerfGc'}) do
+            pcall(function()
+                local target = Toggles[name] or Options[name]
+                if target and target.OnChanged then
+                    target:OnChanged(function()
+                        task.defer(function() pcall(applyLowEnd, notifReady) end)
+                    end)
+                end
+            end)
+        end
+
+        -- Initial apply after autoload config settles, then keep enforcing
+        -- quality/shadows (the game resets them on respawn/join) and run GC.
+        task.spawn(function()
+            task.wait(2.2)
+            pcall(applyLowEnd, false)
+            notifReady = true
+            local lastGc = os.clock()
+            while true do
+                task.wait(5)
+                if lowEndOn() then
+                    local q = math.clamp(math.floor(tonumber(Options.IS_PerfQuality and Options.IS_PerfQuality.Value) or 1), 1, 10)
+                    if getQuality() ~= q then pcall(applyQuality, q) end
+                    pcall(function()
+                        local lighting = game:GetService('Lighting')
+                        if lighting.GlobalShadows then lighting.GlobalShadows = false end
+                    end)
+                    local cap = math.clamp(math.floor(tonumber(Options.IS_PerfFpsCap and Options.IS_PerfFpsCap.Value) or 20), 1, 240)
+                    local cur = currentFpsCap()
+                    if cur and cur ~= cap then pcall(applyFpsCap, cap) end
+                    if Toggles.IS_PerfGc and Toggles.IS_PerfGc.Value and os.clock() - lastGc >= 30 then
+                        lastGc = os.clock()
+                        pcall(function() collectgarbage('collect') end)
+                    end
+                end
+            end
+        end)
+    end)
+
     -- === CUSTOM HIT SOUNDS (audio files in workspace/unnamed) ===
     -- Adds every .mp3/.ogg/.wav/.flac in the folder to the existing hit sound
     -- dropdown as "custom: <file>". The script's own hit sound system plays
