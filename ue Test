@@ -496023,9 +496023,10 @@ task.spawn(function()
     end)
 
     -- === LOW-END PERFORMANCE MODE (in Settings tab) ===
-    -- Drops graphics to the lowest level, caps FPS (20 by default), turns off
-    -- shadows, cuts particle/trail/beam effects, and runs GC periodically.
-    -- Everything is restored when the toggle is switched off.
+    -- Lowers graphics, caps FPS, cuts shadows, optionally strips textures and
+    -- effects for an ultra-ugly low-memory look, and runs periodic GC.
+    -- Everything is restored when the mode is switched off. Weak tables are
+    -- used so hidden instances can still be garbage-collected normally.
     pcall(function()
         local settingsTab
         for name, tab in pairs(lib.Window.Tabs) do
@@ -496036,7 +496037,6 @@ task.spawn(function()
         local perfGroup = settingsTab:AddRightGroupbox('Performance / Low-End')
         local perfLabel
         pcall(function() perfLabel = perfGroup:AddLabel('Status: init', true) end)
-
         local function setStatus(txt)
             if not perfLabel then return end
             pcall(function()
@@ -496044,25 +496044,28 @@ task.spawn(function()
             end)
         end
 
+        local origQuality, origFps, origShadows, applied = nil, nil, nil, false
+        local applyLowEnd
+        local notifReady = false
+
         pcall(function()
             perfGroup:AddToggle('IS_LowEndMode', {
                 Text = 'Extreme Low-End Mode',
                 Default = true,
-                Tooltip = 'Lowest graphics, FPS cap 20, shadows off, effect cut, periodic GC',
+                Tooltip = 'Lowest graphics, FPS cap 20, shadows off, periodic GC',
             })
         end)
         pcall(function()
-            perfGroup:AddToggle('IS_PerfCutFx', {
-                Text = 'Cut Particles / Trails / Beams',
+            perfGroup:AddToggle('IS_PerfUgly', {
+                Text = 'Ultra Ugly Mode (no textures/effects)',
                 Default = true,
-                Tooltip = 'Disables ParticleEmitter, Trail, Beam, Fire, Smoke, Sparkles while Low-End is on',
+                Tooltip = 'Hides Decals/Textures, post-processing, atmosphere and particles to cut render + memory load',
             })
         end)
         pcall(function()
             perfGroup:AddSlider('IS_PerfFpsCap', {
                 Text = 'FPS Cap',
                 Default = 20, Min = 10, Max = 60, Rounding = 0,
-                Tooltip = '20 = extreme low load. Uses setfpscap or DFIntTaskSchedulerTargetFps fallback',
             })
         end)
         pcall(function()
@@ -496073,15 +496076,11 @@ task.spawn(function()
         end)
         pcall(function()
             perfGroup:AddToggle('IS_PerfGc', {
-                Text = 'GC every 30s',
+                Text = 'GC every 60s',
                 Default = true,
                 Tooltip = 'collectgarbage("collect") while Low-End mode is active',
             })
         end)
-        local origQuality, origFps, origShadows, applied = nil, nil, nil, false
-        local applyLowEnd
-        local notifReady = false
-
         pcall(function()
             perfGroup:AddButton({
                 Text = 'Apply Now',
@@ -496104,18 +496103,7 @@ task.spawn(function()
 
         local function applyQuality(q)
             q = math.clamp(math.floor(tonumber(q) or 1), 1, 10)
-            local any = false
-            if pcall(function() settings().Rendering.QualityLevel = q end) then any = true end
-            pcall(function()
-                local us = UserSettings()
-                local ugs = us and us:GetService('UserGameSettings')
-                if ugs then
-                    local okE, eV = pcall(function() return Enum.SavedQualitySetting['QualityLevel' .. tostring(q)] end)
-                    if okE and eV ~= nil then ugs.SavedQualityLevel = eV end
-                    any = true
-                end
-            end)
-            return any
+            return pcall(function() settings().Rendering.QualityLevel = q end)
         end
 
         local function capFns()
@@ -496149,52 +496137,81 @@ task.spawn(function()
             return false, 'no-fps-api'
         end
 
-        local FX_CLASSES = {
-            ParticleEmitter = true,
-            Trail = true,
-            Beam = true,
-            Fire = true,
-            Smoke = true,
-            Sparkles = true,
+        -- Ultra ugly: hide textures / decals / post FX / particles. Original
+        -- property values are kept with weak keys so destroyed instances are
+        -- still collected.
+        local UGLY_ENABLED = { Enabled = false }
+        local UGLY_PROPS = {
+            ParticleEmitter = UGLY_ENABLED,
+            Trail = UGLY_ENABLED,
+            Beam = UGLY_ENABLED,
+            Fire = UGLY_ENABLED,
+            Smoke = UGLY_ENABLED,
+            Sparkles = UGLY_ENABLED,
+            BloomEffect = UGLY_ENABLED,
+            BlurEffect = UGLY_ENABLED,
+            ColorCorrectionEffect = UGLY_ENABLED,
+            DepthOfFieldEffect = UGLY_ENABLED,
+            SunRaysEffect = UGLY_ENABLED,
+            Decal = { Transparency = 1 },
+            Texture = { Transparency = 1 },
+            Atmosphere = { Density = 0 },
         }
-        local fxSaved = {}
-        local fxConn = nil
+        local uglySaved = setmetatable({}, { __mode = 'k' })
+        local uglyConns = {}
 
-        local function cutOneFx(inst)
-            if fxSaved[inst] ~= nil then return end
-            local ok, enabled = pcall(function() return inst.Enabled end)
-            if ok and type(enabled) == 'boolean' then
-                fxSaved[inst] = enabled
-                pcall(function() inst.Enabled = false end)
+        local function uglyOne(inst)
+            if uglySaved[inst] then return end
+            local props = UGLY_PROPS[inst.ClassName]
+            if not props then return end
+            local saved = {}
+            for prop, target in pairs(props) do
+                local ok, cur = pcall(function() return inst[prop] end)
+                if ok and cur ~= nil then
+                    saved[prop] = cur
+                    pcall(function() inst[prop] = target end)
+                end
             end
+            if next(saved) ~= nil then uglySaved[inst] = saved end
         end
 
-        local function enableFxCut(on)
+        local function uglyScan(root)
+            task.spawn(function()
+                local ok, list = pcall(function() return root:GetDescendants() end)
+                if not ok or type(list) ~= 'table' then return end
+                local n = 0
+                for _, d in ipairs(list) do
+                    if UGLY_PROPS[d.ClassName] then uglyOne(d) end
+                    n = n + 1
+                    if n % 400 == 0 then task.wait() end
+                end
+            end)
+        end
+
+        local function setUgly(on)
             if on then
-                if fxConn then return end
-                fxConn = workspace.DescendantAdded:Connect(function(d)
-                    if FX_CLASSES[d.ClassName] then cutOneFx(d) end
-                end)
-                task.spawn(function()
-                    local ok, list = pcall(function() return workspace:GetDescendants() end)
-                    if ok and type(list) == 'table' then
-                        for _, d in ipairs(list) do
-                            if FX_CLASSES[d.ClassName] then cutOneFx(d) end
-                            if #fxSaved % 500 == 0 and #fxSaved > 0 then task.wait() end
-                        end
-                    end
-                end)
-            else
-                if fxConn then
-                    pcall(function() fxConn:Disconnect() end)
-                    fxConn = nil
-                end
-                for inst, orig in pairs(fxSaved) do
-                    pcall(function()
-                        if inst and inst.Parent ~= nil then inst.Enabled = orig end
+                if #uglyConns > 0 then return end
+                local function hook(root)
+                    local c = root.DescendantAdded:Connect(function(d)
+                        if UGLY_PROPS[d.ClassName] then uglyOne(d) end
                     end)
+                    table.insert(uglyConns, c)
                 end
-                table.clear(fxSaved)
+                pcall(function() hook(workspace) end)
+                pcall(function() hook(game:GetService('Lighting')) end)
+                pcall(function() uglyScan(workspace) end)
+                pcall(function() uglyScan(game:GetService('Lighting')) end)
+            else
+                for _, c in ipairs(uglyConns) do pcall(function() c:Disconnect() end) end
+                table.clear(uglyConns)
+                for inst, saved in pairs(uglySaved) do
+                    for prop, orig in pairs(saved) do
+                        pcall(function()
+                            if inst and inst.Parent ~= nil then inst[prop] = orig end
+                        end)
+                    end
+                end
+                table.clear(uglySaved)
             end
         end
 
@@ -496212,7 +496229,7 @@ task.spawn(function()
                         pcall(function() game:GetService('Lighting').GlobalShadows = origShadows end)
                         origShadows = nil
                     end
-                    pcall(enableFxCut, false)
+                    pcall(setUgly, false)
                     setStatus('OFF')
                 end
                 return
@@ -496227,61 +496244,76 @@ task.spawn(function()
 
             local q = (Options.IS_PerfQuality and Options.IS_PerfQuality.Value) or 1
             local cap = (Options.IS_PerfFpsCap and Options.IS_PerfFpsCap.Value) or 20
-            local okQ = applyQuality(q)
-            local okF, howF = applyFpsCap(cap)
+            applyQuality(q)
+            local _, howF = applyFpsCap(cap)
             pcall(function() game:GetService('Lighting').GlobalShadows = false end)
-            local cutFx = Toggles.IS_PerfCutFx and Toggles.IS_PerfCutFx.Value
-            pcall(enableFxCut, cutFx == true)
+            local ugly = Toggles.IS_PerfUgly and Toggles.IS_PerfUgly.Value == true
+            pcall(setUgly, ugly)
 
             setStatus(('ON | Q=%s | FPS=%s (%s)%s'):format(
                 tostring(q), tostring(cap), tostring(howF),
-                cutFx and ' | FX cut' or ''))
-            if showToast and lib and lib.Notify then
+                ugly and ' | UGLY' or ''))
+            if showToast and notifReady and lib and lib.Notify then
                 pcall(function()
-                    lib:Notify(('[LowEnd] Q=%s FPS=%s via %s'):format(tostring(q), tostring(cap), tostring(howF)), 3)
+                    lib:Notify(('[LowEnd] Q=%s FPS=%s via %s%s'):format(
+                        tostring(q), tostring(cap), tostring(howF),
+                        ugly and ' | ugly mode' or ''), 3)
                 end)
             end
         end
 
-        for _, name in ipairs({'IS_LowEndMode', 'IS_PerfCutFx', 'IS_PerfFpsCap', 'IS_PerfQuality', 'IS_PerfGc'}) do
+        local pendingApply = false
+        local function scheduleApply()
+            if pendingApply then return end
+            pendingApply = true
+            task.defer(function()
+                pendingApply = false
+                pcall(applyLowEnd, notifReady)
+            end)
+        end
+
+        for _, name in ipairs({'IS_LowEndMode', 'IS_PerfUgly', 'IS_PerfFpsCap', 'IS_PerfQuality', 'IS_PerfGc'}) do
             pcall(function()
                 local target = Toggles[name] or Options[name]
                 if target and target.OnChanged then
-                    target:OnChanged(function()
-                        task.defer(function() pcall(applyLowEnd, notifReady) end)
-                    end)
+                    target:OnChanged(function() scheduleApply() end)
                 end
             end)
         end
 
-        -- Initial apply after autoload config settles, then keep enforcing
-        -- quality/shadows (the game resets them on respawn/join) and run GC.
+        -- Initial apply after config load settles, then gently enforce only when
+        -- the game resets quality/shadows (throttled so it cannot hitch).
         task.spawn(function()
-            task.wait(2.2)
+            task.wait(3)
             pcall(applyLowEnd, false)
             notifReady = true
             local lastGc = os.clock()
+            local lastEnforce = os.clock()
             while true do
                 task.wait(5)
                 if lowEndOn() then
-                    local q = math.clamp(math.floor(tonumber(Options.IS_PerfQuality and Options.IS_PerfQuality.Value) or 1), 1, 10)
-                    if getQuality() ~= q then pcall(applyQuality, q) end
-                    pcall(function()
-                        local lighting = game:GetService('Lighting')
-                        if lighting.GlobalShadows then lighting.GlobalShadows = false end
-                    end)
-                    local cap = math.clamp(math.floor(tonumber(Options.IS_PerfFpsCap and Options.IS_PerfFpsCap.Value) or 20), 1, 240)
-                    local cur = currentFpsCap()
-                    if cur and cur ~= cap then pcall(applyFpsCap, cap) end
-                    if Toggles.IS_PerfGc and Toggles.IS_PerfGc.Value and os.clock() - lastGc >= 30 then
-                        lastGc = os.clock()
+                    local now = os.clock()
+                    if now - lastEnforce >= 10 then
+                        lastEnforce = now
+                        local q = math.clamp(math.floor(tonumber(Options.IS_PerfQuality and Options.IS_PerfQuality.Value) or 1), 1, 10)
+                        local curQ = getQuality()
+                        if curQ and curQ ~= q then pcall(applyQuality, q) end
+                        pcall(function()
+                            local lighting = game:GetService('Lighting')
+                            if lighting.GlobalShadows then lighting.GlobalShadows = false end
+                        end)
+                        local cap = math.clamp(math.floor(tonumber(Options.IS_PerfFpsCap and Options.IS_PerfFpsCap.Value) or 20), 1, 240)
+                        local cur = currentFpsCap()
+                        if cur and cur ~= cap then pcall(applyFpsCap, cap) end
+                    end
+                    if Toggles.IS_PerfGc and Toggles.IS_PerfGc.Value and now - lastGc >= 60 then
+                        lastGc = now
                         pcall(function() collectgarbage('collect') end)
                     end
                 end
             end
         end)
     end)
-
     -- === CUSTOM HIT SOUNDS (audio files in workspace/unnamed) ===
     -- Adds every .mp3/.ogg/.wav/.flac in the folder to the existing hit sound
     -- dropdown as "custom: <file>". The script's own hit sound system plays
